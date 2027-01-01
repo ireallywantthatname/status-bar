@@ -1,68 +1,11 @@
 import app from "ags/gtk4/app"
 import { Astal, Gtk, Gdk } from "ags/gtk4"
-import { Accessor, createBinding, For, onCleanup } from "ags"
+import { Accessor, createBinding, createComputed, For, onCleanup } from "ags"
 import { execAsync } from "ags/process"
 import { createPoll } from "ags/time"
-import GLib from "gi://GLib?version=2.0"
 import Hyprland from "gi://AstalHyprland"
 import PangoCairo from "gi://PangoCairo"
-
-const USAGE_POLL_INTERVAL_MS = 5 * 60 * 1000
-const AGY_BIN =
-  GLib.find_program_in_path("agy") ??
-  GLib.build_filenamev([GLib.get_home_dir(), ".local", "bin", "agy"])
-
-type UsageBucket = {
-  id?: string
-  remaining_fraction?: number
-}
-
-type UsagePayload = {
-  command?: {
-    data?: {
-      groups?: Array<{
-        buckets?: UsageBucket[]
-      }>
-    }
-  }
-}
-
-function parseGeminiWeeklyUsage(stdout: string): string | null {
-  const payload = JSON.parse(stdout) as UsagePayload
-  const groups = payload.command?.data?.groups ?? []
-  for (const group of groups) {
-    const bucket = group.buckets?.find((b) => b.id === "gemini-weekly")
-    if (typeof bucket?.remaining_fraction === "number") {
-      const percent = Math.round(
-        Math.min(1, Math.max(0, bucket.remaining_fraction)) * 100,
-      )
-      return `${percent}%`
-    }
-  }
-  return null
-}
-
-let usageFetchInFlight = false
-
-async function fetchGeminiWeeklyUsage(prev: string): Promise<string> {
-  if (usageFetchInFlight) return prev
-  usageFetchInFlight = true
-  try {
-    const stdout = await execAsync([AGY_BIN, "usage", "--json"])
-    return parseGeminiWeeklyUsage(stdout) ?? prev
-  } catch (error) {
-    console.error(error)
-    return prev
-  } finally {
-    usageFetchInFlight = false
-  }
-}
-
-const geminiWeeklyUsage = createPoll(
-  "",
-  USAGE_POLL_INTERVAL_MS,
-  fetchGeminiWeeklyUsage,
-)
+import { codexUsage, geminiUsage } from "./usage"
 
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
 const MONTHS = [
@@ -95,10 +38,12 @@ function formatTime() {
 function RotatedLabel({
   class: className,
   label,
+  tooltipText,
   visible = true,
 }: {
   class?: string
   label: string | Accessor<string>
+  tooltipText?: string | Accessor<string>
   visible?: boolean | Accessor<boolean>
 }) {
   const getText = () => (typeof label === "string" ? label : label.get())
@@ -107,6 +52,7 @@ function RotatedLabel({
     <drawingarea
       class={className}
       visible={visible}
+      tooltipText={tooltipText}
       hexpand={false}
       vexpand={false}
       halign={Gtk.Align.CENTER}
@@ -189,12 +135,58 @@ function Workspaces() {
   )
 }
 
-function GeminiUsage() {
+function formatQuotaWindow(minutes?: number | null) {
+  if (!minutes) return "quota"
+  if (minutes === 7 * 24 * 60) return "weekly"
+  if (minutes % 60 === 0) return `${minutes / 60}h`
+  return `${minutes}m`
+}
+
+function formatResetTime(resetsAt?: number) {
+  if (resetsAt === undefined) return ""
+  const resetTime = new Date(resetsAt).toLocaleString(undefined, {
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  })
+  return `, resets ${resetTime}`
+}
+
+function Usage() {
+  const display = createComputed(() => {
+    const readings = [
+      ["Gemini", geminiUsage()],
+      ["Codex", codexUsage()],
+    ] as const
+    const percentages: string[] = []
+    const details: string[] = []
+
+    for (const [name, reading] of readings) {
+      if (!reading) continue
+
+      const [tightest] = reading.windows
+      percentages.push(`${Math.round(tightest.remainingPercent)}%`)
+      const stale = reading.stale ? " (stale)" : ""
+      for (const window of reading.windows) {
+        const duration = formatQuotaWindow(window.durationMinutes)
+        const remaining = Math.round(window.remainingPercent)
+        const reset = formatResetTime(window.resetsAt)
+        details.push(
+          `${name} (${duration}): ${remaining}% left${reset}${stale}`,
+        )
+      }
+    }
+
+    return { label: percentages.join("  "), tooltip: details.join("\n") }
+  })
+
   return (
     <RotatedLabel
       class="Usage"
-      label={geminiWeeklyUsage}
-      visible={geminiWeeklyUsage((value) => value.length > 0)}
+      label={display(({ label }) => label)}
+      tooltipText={display(({ tooltip }) => tooltip)}
+      visible={display(({ label }) => label.length > 0)}
     />
   )
 }
@@ -251,7 +243,7 @@ export default function Bar(gdkmonitor: Gdk.Monitor) {
           spacing={8}
           halign={Gtk.Align.CENTER}
         >
-          <GeminiUsage />
+          <Usage />
           <Clock />
         </box>
       </centerbox>
